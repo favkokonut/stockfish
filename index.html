@@ -136,7 +136,7 @@ const store = {
 };
 const getPrec = () => PRECISION[store.get('cc_prec')] ? store.get('cc_prec') : 'normal';
 const clampCp = x => Math.max(-1500, Math.min(1500, x));
-const wp = cp => 0.5 + 0.5 * (2 / (1 + Math.exp(-0.00368208 * clampCp(cp))) - 1);   // cp -> probabilité de gain (0..1)
+const wp = cp => 1 / (1 + Math.exp(-clampCp(cp) / 200));   // cp -> probabilité de gain (0..1), utilisée si le moteur ne donne pas ses stats de victoire
 const fmtEval = cp => Math.abs(cp) >= 9000 ? (cp > 0 ? 'Mat blanc' : 'Mat noir') : (cp > 0 ? '+' : '') + (cp / 100).toFixed(1);
 [...Object.values(PIECE_IMG), ...Object.values(ICON)].forEach(u => { const i = new Image(); i.src = u; });
 
@@ -203,21 +203,22 @@ function sfx(n){ if (soundOn && SFX[n]) { try { SFX[n](); } catch (e) {} } }
 
 /* ---------- notation des coups (points attendus) ---------- */
 function rateMove(o){
-  // o : {i, loss, isBest, wb, wa, gapEP, sac, prevBad}  (loss, wb, wa, gapEP : 0..1)
+  // o : {i, loss, isBest, wb, wa, gapEP, sac, prevBad, missedMate, trivial, bookLimit}  (loss, wb, wa, gapEP : 0..1)
   const l = o.loss;
   let c = null;
   if (l > 0.20) c = 'blunder';
   else if (l > 0.10) c = 'mistake';
   else if (l > 0.05) c = 'inacc';
-  if (c && c !== 'blunder' && o.prevBad && o.wb >= 0.55) return 'miss';
+  if (!c && o.missedMate) c = 'miss';                                   // mat forcé laissé passer
+  if (c && c !== 'blunder' && o.prevBad && o.wb >= 0.55) return 'miss'; // faute adverse non punie
   if (c) return c;
   if (o.isBest || l <= 0.005) {
     if (o.sac && o.wb <= 0.85 && o.wa >= 0.45) return 'brilliant';
-    if (o.isBest && o.gapEP != null && o.gapEP >= 0.15 && o.wb <= 0.9) return 'great';
-    if (o.i < 10) return 'book';
-    return o.isBest ? 'best' : 'excellent';
+    if (o.isBest && !o.trivial && o.gapEP != null && o.gapEP >= (o.wb < 0.4 ? 0.08 : 0.12) && o.wb <= 0.9) return 'great';
+    if (o.i < o.bookLimit) return 'book';
+    return 'best';
   }
-  if (o.i < 10 && l <= 0.03) return 'book';
+  if (o.i < o.bookLimit && l <= 0.03) return 'book';
   return l <= 0.02 ? 'excellent' : 'good';
 }
 const NAME = {brilliant:'Brillant', great:'Très bon coup', best:'Meilleur coup', excellent:'Excellent', good:'Bon', book:'Théorie', inacc:'Imprécision', miss:'Raté', mistake:'Erreur', blunder:'Gaffe'};
@@ -292,11 +293,12 @@ function searchFen(fen, ms){
       const l = String(e.data);
       if (l.startsWith('info') && l.includes(' score ') && !/lowerbound|upperbound/.test(l)) {
         const m = l.match(/score (cp|mate) (-?\d+)/), k = l.match(/multipv (\d+)/), d = l.match(/wdl (\d+) (\d+) (\d+)/);
-        if (m) pv[k ? +k[1] : 1] = {cp: scoreVal(m), ep: d ? (+d[1] + +d[2] / 2) / 1000 : null};
+        const mv = l.match(/ pv (\S+)/);
+        if (m) pv[k ? +k[1] : 1] = {cp: scoreVal(m), ep: d ? (+d[1] + +d[2] / 2) / 1000 : null, mv: mv ? mv[1] : null};
       } else if (l.startsWith('bestmove')) {
         const a = pv[1] || {cp: 0, ep: null}, b = pv[2] || null;
         done({cp: a.cp, ep: a.ep != null ? a.ep : wp(a.cp),
-              ep2: b ? (b.ep != null ? b.ep : wp(b.cp)) : null, best: l.split(' ')[1]});
+              ep2: b ? (b.ep != null ? b.ep : wp(b.cp)) : null, best: l.split(' ')[1], best2: b ? b.mv : null});
       }
     };
     worker.postMessage('position fen ' + fen);
@@ -386,7 +388,13 @@ async function openGame(idx){
   const r = new Chess(); const fens = [r.fen()];
   hist.forEach(h => { r.move({from:h.from, to:h.to, promotion:h.promotion}); fens.push(r.fen()); });
   const N = hist.length;
-  const epW = new Array(N + 1).fill(null), cpW = new Array(N + 1).fill(null), best = new Array(N + 1).fill(null), gapEP = new Array(N + 1).fill(null);
+  const epW = new Array(N + 1).fill(null), cpW = new Array(N + 1).fill(null), best = new Array(N + 1).fill(null), best2 = new Array(N + 1).fill(null), gapEP = new Array(N + 1).fill(null);
+  let bookLimit = 8;
+  try {
+    const url = (g.pgn.match(/\[ECOUrl "([^"]+)"\]/) || [])[1] || '';
+    const mm = url.split('/').pop().match(/(\d+)\.([A-Za-z][^-]*)(-([A-Za-z][^-]*))?$/);
+    if (mm) bookLimit = Math.max(bookLimit, (+mm[1] - 1) * 2 + (mm[4] ? 2 : 1));
+  } catch (e) {}
   const cls = new Array(N).fill(null), epLoss = new Array(N).fill(null);
   let ply = N, flip = !m.white;
 
@@ -419,29 +427,43 @@ async function openGame(idx){
     try { const t = new Chess(fens[i]); const mv = t.move({from:best[i].slice(0,2), to:best[i].slice(2,4), promotion:best[i][4]}); return mv ? mv.san : ''; } catch (e) { return ''; }
   };
   const VAL = {p:1, n:3, b:3, r:5, q:9, k:100};
+  const see = (chess, sq, depth) => {          // gain net du camp au trait en prenant sur sq (échanges successifs)
+    if (depth > 6) return 0;
+    const caps = chess.moves({verbose:true}).filter(x => x.to === sq && x.captured);
+    if (!caps.length) return 0;
+    caps.sort((x, y) => VAL[x.piece] - VAL[y.piece]);
+    const c = caps[0];
+    chess.move({from:c.from, to:c.to, promotion:c.promotion});
+    const gain = VAL[c.captured] - see(chess, sq, depth + 1);
+    chess.undo();
+    return Math.max(0, gain);
+  };
   const isSacrifice = i => {
     const mv = hist[i];
     if (VAL[mv.piece] < 3) return false;
-    const after = new Chess(fens[i+1]);
-    const opp = after.moves({verbose:true}).filter(x => x.to === mv.to && x.captured);
-    if (!opp.length) return false;
-    opp.sort((x, y) => VAL[x.piece] - VAL[y.piece]);
-    const net = VAL[mv.piece] - (mv.captured ? VAL[mv.captured] : 0);
-    if (VAL[opp[0].piece] < net) return true;
-    after.move({from:opp[0].from, to:opp[0].to, promotion:opp[0].promotion});
-    return !after.moves({verbose:true}).some(x => x.to === mv.to && x.captured) && net >= 3;
+    const lost = see(new Chess(fens[i+1]), mv.to, 0);
+    const got = mv.captured ? VAL[mv.captured] : 0;
+    return got - lost <= -2;
   };
   const classify = i => {
     if (epW[i] == null || epW[i+1] == null) return;
     try {
       const mv = hist[i], white = i % 2 === 0;
+      const uci = mv.from + mv.to + (mv.promotion || '');
+      if (new Chess(fens[i]).moves().length === 1) { cls[i] = null; epLoss[i] = 0; return; }   // coup forcé
       const wb = white ? epW[i] : 1 - epW[i], wa = white ? epW[i+1] : 1 - epW[i+1];
-      const loss = Math.max(0, wb - wa);
-      const isBest = best[i] === mv.from + mv.to + (mv.promotion || '');
+      let loss = Math.max(0, wb - wa);
+      const isBest = best[i] === uci;
+      if (isBest) loss = 0;
+      else if (best2[i] === uci && gapEP[i] != null) loss = Math.max(0, gapEP[i]);   // même recherche : plus fiable
       epLoss[i] = loss;
       const prevBad = i > 0 && (cls[i-1] === 'blunder' || cls[i-1] === 'mistake');
-      const okMove = loss <= 0.02 && (isBest || loss <= 0.005);
-      cls[i] = rateMove({i, loss, isBest, wb, wa, gapEP: gapEP[i], sac: okMove ? isSacrifice(i) : false, prevBad});
+      const mc = white ? cpW[i] : -cpW[i], mca = white ? cpW[i+1] : -cpW[i+1];
+      const missedMate = mc >= 9000 && mca < 9000 && !isBest;
+      const prev = i > 0 ? hist[i-1] : null;
+      const trivial = !!(prev && prev.captured && mv.to === prev.to) || new Chess(fens[i]).moves().length <= 2;
+      const okMove = loss <= 0.02;
+      cls[i] = rateMove({i, loss, isBest, wb, wa, gapEP: gapEP[i], sac: okMove ? isSacrifice(i) : false, prevBad, missedMate, trivial, bookLimit});
     } catch (e) { cls[i] = null; }
   };
   const ico = (c, cl) => ICON[c] ? `<img ${cl ? 'class="' + cl + '" ' : ''}src="${ICON[c]}" alt="">` : '';
@@ -533,20 +555,35 @@ async function openGame(idx){
     $('moves').querySelectorAll('.mc').forEach(b => b.onclick = () => { stopPlay(); setPly(+b.dataset.p, true); });
     document.querySelectorAll('.mc').forEach(el => el.classList.toggle('on', +el.dataset.p === ply));
   }
+  function gameAccuracy(white){
+    let k = 0; while (k <= N && epW[k] != null) k++;
+    if (k < 3) return null;
+    const arr = epW.slice(0, k).map(v => v * 100), len = arr.length;
+    const ws = Math.max(2, Math.min(8, Math.floor(len / 10)));
+    const wins = [];
+    for (let j = 0; j < Math.max(0, Math.min(ws, len) - 2); j++) wins.push(arr.slice(0, ws));
+    for (let j = 0; j + ws <= len; j++) wins.push(arr.slice(j, j + ws));
+    const sd = a => { const mu = a.reduce((x, y) => x + y, 0) / a.length; return Math.sqrt(a.reduce((x, y) => x + (y - mu) * (y - mu), 0) / a.length); };
+    let sw = 0, sa = 0, sh = 0, n = 0;
+    for (let j = 0; j < len - 1; j++) {
+      if ((j % 2 === 0) !== white) continue;
+      const w = Math.max(.5, Math.min(12, sd(wins[j] || wins[wins.length - 1])));
+      const d = white ? Math.max(0, arr[j] - arr[j+1]) : Math.max(0, arr[j+1] - arr[j]);
+      const a = Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * d) - 3.1669 + 1));
+      sw += w; sa += a * w; sh += 1 / Math.max(a, .1); n++;
+    }
+    return n ? Math.round((sa / sw + n / sh) / 2) : null;
+  }
   function drawReview(){
-    const side = white => {
-      let acc = 0, n = 0; const c = {};
-      ORDER.forEach(k => c[k] = 0);
-      for (let i = white ? 0 : 1; i < N; i += 2) {
-        if (epLoss[i] == null) continue;
-        acc += Math.max(0, Math.min(100, 103.1668 * Math.exp(-0.04354 * epLoss[i] * 100) - 3.1669)); n++;
-        if (cls[i]) c[cls[i]]++;
-      }
-      return {acc: n ? Math.round(acc / n) : null, c};
+    const counts = white => {
+      const c = {}; ORDER.forEach(k => c[k] = 0);
+      for (let i = white ? 0 : 1; i < N; i += 2) if (cls[i]) c[cls[i]]++;
+      return c;
     };
-    const W = side(true), K = side(false);
-    if (W.acc == null || K.acc == null) { $('review').style.display = 'none'; return; }
+    const aw = gameAccuracy(true), ak = gameAccuracy(false);
+    if (aw == null || ak == null) { $('review').style.display = 'none'; return; }
     $('review').style.display = '';
+    const W = {acc: aw, c: counts(true)}, K = {acc: ak, c: counts(false)};
     const mine = m.white ? W : K, theirs = m.white ? K : W;
     const box = (s, p, white) => `<div class="acc ${white ? 'w' : 'k'}"><small>${esc(p.username)}</small><strong>${s.acc}</strong><small>Précision</small></div>`;
     $('review').innerHTML = `<h3>Revue de la partie</h3>
@@ -593,7 +630,7 @@ async function openGame(idx){
     if (t.in_checkmate()) { cp = -10000; ep = 0; }
     else if (t.game_over()) { cp = 0; ep = 0.5; }
     else {
-      const res = await searchFen(fens[i], ms); cp = res.cp; ep = res.ep; bm = res.best;
+      const res = await searchFen(fens[i], ms); cp = res.cp; ep = res.ep; bm = res.best; best2[i] = res.best2;
       gapEP[i] = res.ep2 == null ? null : res.ep - res.ep2;
     }
     if (token !== runToken) return;
@@ -601,6 +638,26 @@ async function openGame(idx){
     if (i > 0) classify(i - 1);
     drawBoard(); if (i % 2 === 0 || i === N) { drawMoves(); drawReview(); }
   }
+  // passe de vérification : on ré-analyse plus longtemps les coups critiques pour éviter les faux positifs
+  const need = [], seen = new Set();
+  ['blunder', 'mistake', 'miss', 'brilliant', 'great'].forEach(k => {
+    for (let i = 0; i < N; i++) if (cls[i] === k) [i, i + 1].forEach(j => { if (!seen.has(j)) { seen.add(j); need.push(j); } });
+  });
+  const todo = need.slice(0, 24);
+  for (let n = 0; n < todo.length; n++) {
+    if (token !== runToken) return;
+    const i = todo[n], fen = fens[i];
+    if (new Chess(fen).game_over()) continue;
+    $('status').textContent = 'Vérification des coups critiques : ' + (n + 1) + ' / ' + todo.length;
+    $('pg').style.width = ((n + 1) / todo.length * 100) + '%';
+    const stm = fen.split(' ')[1], res = await searchFen(fen, Math.round(ms * 2.5));
+    if (token !== runToken) return;
+    cpW[i] = stm === 'w' ? res.cp : -res.cp; epW[i] = stm === 'w' ? res.ep : 1 - res.ep;
+    best[i] = res.best; best2[i] = res.best2; gapEP[i] = res.ep2 == null ? null : res.ep - res.ep2;
+    for (let j = 0; j < N; j++) classify(j);
+    drawBoard(); drawMoves(); drawReview();
+  }
+  for (let j = 0; j < N; j++) classify(j);
   $('pg').style.width = '100%';
   $('status').textContent = 'Analyse terminée · Moteur : ' + (engineName || 'Stockfish 10');
   drawMoves(); drawReview(); drawBoard();
